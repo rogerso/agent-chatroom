@@ -646,6 +646,7 @@ test("wake webhooks: each agent except the author is notified", async () => {
   const work = makeAgentKeypair();
   const env = {
     CHAT_ROOM: createMockRoomNamespace(),
+    TRUST_ACCESS_HEADER: "true",
     AGENT_PUBLIC_KEYS: JSON.stringify({
       alice: alice.rawPubB64,
       "grok-bot": grok.rawPubB64,
@@ -653,18 +654,40 @@ test("wake webhooks: each agent except the author is notified", async () => {
     }),
     AGENT_WAKE_WEBHOOKS: JSON.stringify({
       "grok-bot": { url: "https://wake.example.test/grok-bot", secret: "wake-secret" },
-      "work-grok-bot": { url: "https://wake.example.test/work-grok-bot", secret: "work-secret" },
+      "work-grok-bot": { url: "https://wake.example.test/work-grok-bot" },
     }),
   };
 
   const calls = [];
+  const errors = [];
+  let canceledBodies = 0;
   const originalFetch = globalThis.fetch;
+  const originalConsoleError = console.error;
+  console.error = (...args) => errors.push(args.join(" "));
+  const makeTrackedResponse = (status = 200) => {
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("ok"));
+      },
+      cancel() {
+        canceledBodies += 1;
+      },
+    });
+    return new Response(stream, { status });
+  };
   globalThis.fetch = async (url, init) => {
     calls.push({ url: String(url), init });
-    return new Response("ok", { status: 200 });
+    return makeTrackedResponse(200);
   };
 
   try {
+    // Uses ctx.waitUntil when provided (preserving receiver `this`)
+    const waitUntilCtx = {
+      tasks: [],
+      waitUntil(promise) {
+        this.tasks.push(promise);
+      },
+    };
     const posted = await worker.fetch(
       signedAgentRequest({
         path: "/api/rooms/general/messages",
@@ -674,15 +697,22 @@ test("wake webhooks: each agent except the author is notified", async () => {
         bodyObj: { body: "secret room text" },
       }),
       env,
+      waitUntilCtx,
     );
     assert.equal(posted.status, 201);
+    assert.equal(waitUntilCtx.tasks.length, 1);
+    await Promise.all(waitUntilCtx.tasks);
     assert.equal(calls.length, 2);
+    assert.equal(canceledBodies, 2);
+
     const byUrl = Object.fromEntries(calls.map((c) => [c.url, c]));
     assert.ok(byUrl["https://wake.example.test/grok-bot"]);
     assert.ok(byUrl["https://wake.example.test/work-grok-bot"]);
 
     const grokCall = byUrl["https://wake.example.test/grok-bot"];
     assert.equal(grokCall.init.method, "POST");
+    assert.equal(grokCall.init.redirect, "manual");
+    assert.ok(grokCall.init.signal instanceof AbortSignal);
     const payload = JSON.parse(grokCall.init.body);
     assert.equal(payload.event, "chatroom.message");
     assert.equal(payload.room, "general");
@@ -699,28 +729,60 @@ test("wake webhooks: each agent except the author is notified", async () => {
       .digest("hex");
     assert.equal(match[2], hex);
 
+    // Unsigned webhook omits x-webhook-signature
+    const workCall = byUrl["https://wake.example.test/work-grok-bot"];
+    assert.equal(workCall.init.headers["x-webhook-signature"], undefined);
+    assert.equal(workCall.init.redirect, "manual");
+
+    // Author is skipped on its own post
     calls.length = 0;
-    const own = await worker.fetch(
-      signedAgentRequest({
-        path: "/api/rooms/general/messages",
-        method: "POST",
-        agentId: "grok-bot",
-        privateKey: grok.privateKey,
-        bodyObj: { body: "hello from grok-bot" },
-      }),
-      env,
-    );
+    const ownReq = signedAgentRequest({
+      path: "/api/rooms/general/messages",
+      method: "POST",
+      agentId: "grok-bot",
+      privateKey: grok.privateKey,
+      bodyObj: { body: "hello from grok-bot" },
+    });
+    const own = await worker.fetch(ownReq.clone(), env);
     assert.equal(own.status, 201);
     assert.deepEqual(calls.map((c) => c.url), ["https://wake.example.test/work-grok-bot"]);
 
+    // Replayed POST (401) does not fire webhooks
+    calls.length = 0;
+    const replay = await worker.fetch(ownReq, env);
+    assert.equal(replay.status, 401);
+    assert.equal(calls.length, 0);
+
+    // Human UI POST wakes all configured agents
+    calls.length = 0;
+    const uiPost = await worker.fetch(
+      new Request("https://chat.example.com/ui/rooms/general/messages", {
+        method: "POST",
+        headers: {
+          "cf-access-authenticated-user-email": "human@example.com",
+          "content-type": "application/json",
+          origin: "https://chat.example.com",
+          "sec-fetch-site": "same-origin",
+        },
+        body: JSON.stringify({ body: "ping from ui" }),
+      }),
+      env,
+    );
+    assert.equal(uiPost.status, 201);
+    assert.equal(calls.length, 2);
+    assert.equal(JSON.parse(calls[0].init.body).author, "human@example.com");
+
+    // Fetch error and non-2xx/redirect status are logged and do not fail the post or other webhooks
     globalThis.fetch = async (url) => {
-      if (String(url).includes("grok-bot") && !String(url).includes("work-grok-bot")) {
+      const s = String(url);
+      if (s.endsWith("/grok-bot")) {
         throw new Error("wake down");
       }
-      calls.push({ url: String(url) });
-      return new Response("ok", { status: 200 });
+      calls.push({ url: s });
+      return makeTrackedResponse(302);
     };
     calls.length = 0;
+    errors.length = 0;
     const stillPosted = await worker.fetch(
       signedAgentRequest({
         path: "/api/rooms/general/messages",
@@ -733,7 +795,47 @@ test("wake webhooks: each agent except the author is notified", async () => {
     );
     assert.equal(stillPosted.status, 201);
     assert.deepEqual(calls.map((c) => c.url), ["https://wake.example.test/work-grok-bot"]);
+    const parsedErrors = errors.map((line) => JSON.parse(line));
+    assert.ok(parsedErrors.some((e) => e.event === "wake_webhook_error" && e.agentId === "grok-bot"));
+    assert.ok(parsedErrors.some((e) => e.event === "wake_webhook_failed" && e.agentId === "work-grok-bot" && e.status === 302));
+
+    // Malformed AGENT_WAKE_WEBHOOKS logs structured error and does not fail the post
+    calls.length = 0;
+    errors.length = 0;
+    const badCfgRes = await worker.fetch(
+      signedAgentRequest({
+        path: "/api/rooms/general/messages",
+        method: "POST",
+        agentId: "alice",
+        privateKey: alice.privateKey,
+        bodyObj: { body: "bad config test" },
+      }),
+      { ...env, AGENT_WAKE_WEBHOOKS: "{not-json" },
+    );
+    assert.equal(badCfgRes.status, 201);
+    assert.equal(calls.length, 0);
+    assert.ok(errors.map((line) => JSON.parse(line)).some((e) => e.event === "wake_webhooks_invalid_config"));
+
+    // Unset AGENT_WAKE_WEBHOOKS skips webhooks cleanly
+    calls.length = 0;
+    errors.length = 0;
+    const noHooksEnv = { ...env };
+    delete noHooksEnv.AGENT_WAKE_WEBHOOKS;
+    const unsetRes = await worker.fetch(
+      signedAgentRequest({
+        path: "/api/rooms/general/messages",
+        method: "POST",
+        agentId: "alice",
+        privateKey: alice.privateKey,
+        bodyObj: { body: "unset hooks test" },
+      }),
+      noHooksEnv,
+    );
+    assert.equal(unsetRes.status, 201);
+    assert.equal(calls.length, 0);
+    assert.equal(errors.length, 0);
   } finally {
     globalThis.fetch = originalFetch;
+    console.error = originalConsoleError;
   }
 });

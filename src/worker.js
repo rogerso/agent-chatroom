@@ -23,6 +23,7 @@ const MAX_CLOCK_SKEW_SECONDS = 300;
 const NONCE_TTL_SECONDS = 660;
 const JWKS_CACHE_TTL_MS = 5 * 60 * 1000;
 const JWKS_MIN_REFRESH_MS = 10 * 1000;
+const WAKE_TIMEOUT_MS = 5000;
 
 const jwksCache = new Map();
 
@@ -30,9 +31,16 @@ function parseWakeWebhooks(raw) {
   if (!raw) return {};
   try {
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      console.error(JSON.stringify({ event: "wake_webhooks_invalid_config" }));
+      return {};
+    }
     return parsed;
-  } catch {
+  } catch (err) {
+    console.error(JSON.stringify({
+      event: "wake_webhooks_invalid_config",
+      error: err instanceof Error ? err.message : String(err),
+    }));
     return {};
   }
 }
@@ -49,17 +57,32 @@ async function hmacSha256Hex(secret, text) {
   return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function postWake(url, secret, payload) {
-  const headers = { "content-type": "application/json" };
-  if (typeof secret === "string" && secret) {
-    const t = String(Math.floor(Date.now() / 1000));
-    const hex = await hmacSha256Hex(secret, `${t}.${payload}`);
-    headers["x-webhook-signature"] = `t=${t},v1=${hex}`;
-  }
+async function postWake(agentId, url, secret, payload) {
   try {
-    await fetch(url, { method: "POST", headers, body: payload });
-  } catch {
+    const headers = { "content-type": "application/json" };
+    if (typeof secret === "string" && secret) {
+      const t = String(Math.floor(Date.now() / 1000));
+      const hex = await hmacSha256Hex(secret, `${t}.${payload}`);
+      headers["x-webhook-signature"] = `t=${t},v1=${hex}`;
+    }
+    const res = await fetch(url, {
+      method: "POST",
+      headers,
+      body: payload,
+      redirect: "manual",
+      signal: AbortSignal.timeout(WAKE_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      console.error(JSON.stringify({ event: "wake_webhook_failed", agentId, status: res.status }));
+    }
+    await res.body?.cancel();
+  } catch (err) {
     // The room post already succeeded; a missed wake is not a failed post.
+    console.error(JSON.stringify({
+      event: "wake_webhook_error",
+      agentId,
+      error: err instanceof Error ? err.message : String(err),
+    }));
   }
 }
 
@@ -81,13 +104,13 @@ async function notifyWakeWebhooks(env, message) {
   for (const [agentId, hook] of Object.entries(hooks)) {
     if (!hook || typeof hook !== "object" || typeof hook.url !== "string" || !hook.url) continue;
     if (agentId === message.author) continue;
-    tasks.push(postWake(hook.url, hook.secret, payload));
+    tasks.push(postWake(agentId, hook.url, hook.secret, payload));
   }
-  await Promise.all(tasks);
+  await Promise.allSettled(tasks);
 }
 
 async function wakeAfterPost(env, ctx, res) {
-  if (res.status !== 201) return res;
+  if (res.status !== 201 || !env.AGENT_WAKE_WEBHOOKS) return res;
   let message = null;
   try {
     const data = await res.clone().json();
