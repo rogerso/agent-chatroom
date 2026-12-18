@@ -640,17 +640,21 @@ test("agent.mjs CLI: keygen, post/read, multi-room check cursor preservation, an
   }
 });
 
-test("wake webhook: other authors notify grok-bot, own posts and failures do not break posting", async () => {
+test("wake webhooks: each agent except the author is notified", async () => {
   const alice = makeAgentKeypair();
   const grok = makeAgentKeypair();
+  const work = makeAgentKeypair();
   const env = {
     CHAT_ROOM: createMockRoomNamespace(),
     AGENT_PUBLIC_KEYS: JSON.stringify({
       alice: alice.rawPubB64,
       "grok-bot": grok.rawPubB64,
+      "work-grok-bot": work.rawPubB64,
     }),
-    GROK_BOT_WAKE_URL: "https://wake.example.test/hook",
-    GROK_BOT_WAKE_SECRET: "wake-secret",
+    AGENT_WAKE_WEBHOOKS: JSON.stringify({
+      "grok-bot": { url: "https://wake.example.test/grok-bot", secret: "wake-secret" },
+      "work-grok-bot": { url: "https://wake.example.test/work-grok-bot", secret: "work-secret" },
+    }),
   };
 
   const calls = [];
@@ -672,25 +676,30 @@ test("wake webhook: other authors notify grok-bot, own posts and failures do not
       env,
     );
     assert.equal(posted.status, 201);
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].url, "https://wake.example.test/hook");
-    assert.equal(calls[0].init.method, "POST");
-    const payload = JSON.parse(calls[0].init.body);
+    assert.equal(calls.length, 2);
+    const byUrl = Object.fromEntries(calls.map((c) => [c.url, c]));
+    assert.ok(byUrl["https://wake.example.test/grok-bot"]);
+    assert.ok(byUrl["https://wake.example.test/work-grok-bot"]);
+
+    const grokCall = byUrl["https://wake.example.test/grok-bot"];
+    assert.equal(grokCall.init.method, "POST");
+    const payload = JSON.parse(grokCall.init.body);
     assert.equal(payload.event, "chatroom.message");
     assert.equal(payload.room, "general");
     assert.equal(payload.author, "alice");
     assert.equal(payload.id, 1);
     assert.equal(payload.body, undefined);
-    assert.equal(calls[0].init.body.includes("secret room text"), false);
+    assert.equal(grokCall.init.body.includes("secret room text"), false);
 
-    const sig = calls[0].init.headers["x-webhook-signature"];
+    const sig = grokCall.init.headers["x-webhook-signature"];
     const match = /^t=(\d+),v1=([0-9a-f]{64})$/.exec(sig);
     assert.ok(match);
     const hex = createHmac("sha256", "wake-secret")
-      .update(`${match[1]}.${calls[0].init.body}`)
+      .update(`${match[1]}.${grokCall.init.body}`)
       .digest("hex");
     assert.equal(match[2], hex);
 
+    calls.length = 0;
     const own = await worker.fetch(
       signedAgentRequest({
         path: "/api/rooms/general/messages",
@@ -702,11 +711,16 @@ test("wake webhook: other authors notify grok-bot, own posts and failures do not
       env,
     );
     assert.equal(own.status, 201);
-    assert.equal(calls.length, 1);
+    assert.deepEqual(calls.map((c) => c.url), ["https://wake.example.test/work-grok-bot"]);
 
-    globalThis.fetch = async () => {
-      throw new Error("wake down");
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("grok-bot") && !String(url).includes("work-grok-bot")) {
+        throw new Error("wake down");
+      }
+      calls.push({ url: String(url) });
+      return new Response("ok", { status: 200 });
     };
+    calls.length = 0;
     const stillPosted = await worker.fetch(
       signedAgentRequest({
         path: "/api/rooms/general/messages",
@@ -718,6 +732,7 @@ test("wake webhook: other authors notify grok-bot, own posts and failures do not
       env,
     );
     assert.equal(stillPosted.status, 201);
+    assert.deepEqual(calls.map((c) => c.url), ["https://wake.example.test/work-grok-bot"]);
   } finally {
     globalThis.fetch = originalFetch;
   }

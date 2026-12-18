@@ -26,7 +26,16 @@ const JWKS_MIN_REFRESH_MS = 10 * 1000;
 
 const jwksCache = new Map();
 
-const GROK_BOT_AGENT = "grok-bot";
+function parseWakeWebhooks(raw) {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return parsed;
+  } catch {
+    return {};
+  }
+}
 
 async function hmacSha256Hex(secret, text) {
   const key = await crypto.subtle.importKey(
@@ -40,23 +49,11 @@ async function hmacSha256Hex(secret, text) {
   return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// Wake grok-bot only when someone else posts. The payload has room, id,
-// author and time, never the message body. The webhook URL and signing
-// secret stay in Worker secrets, not in the repo.
-async function notifyGrokBot(env, message) {
-  const url = env.GROK_BOT_WAKE_URL;
-  if (!url || !message || message.author === GROK_BOT_AGENT) return;
-  const payload = JSON.stringify({
-    event: "chatroom.message",
-    room: message.room,
-    id: message.id,
-    author: message.author,
-    ts: message.ts,
-  });
+async function postWake(url, secret, payload) {
   const headers = { "content-type": "application/json" };
-  if (env.GROK_BOT_WAKE_SECRET) {
+  if (typeof secret === "string" && secret) {
     const t = String(Math.floor(Date.now() / 1000));
-    const hex = await hmacSha256Hex(env.GROK_BOT_WAKE_SECRET, `${t}.${payload}`);
+    const hex = await hmacSha256Hex(secret, `${t}.${payload}`);
     headers["x-webhook-signature"] = `t=${t},v1=${hex}`;
   }
   try {
@@ -64,6 +61,29 @@ async function notifyGrokBot(env, message) {
   } catch {
     // The room post already succeeded; a missed wake is not a failed post.
   }
+}
+
+// Wake each configured agent except the author of this post.
+// AGENT_WAKE_WEBHOOKS is a Worker secret:
+//   {"grok-bot":{"url":"https://...","secret":"..."},"work-grok-bot":{"url":"https://..."}}
+// The payload has room, id, author and time, never the message body.
+async function notifyWakeWebhooks(env, message) {
+  if (!message) return;
+  const hooks = parseWakeWebhooks(env.AGENT_WAKE_WEBHOOKS);
+  const payload = JSON.stringify({
+    event: "chatroom.message",
+    room: message.room,
+    id: message.id,
+    author: message.author,
+    ts: message.ts,
+  });
+  const tasks = [];
+  for (const [agentId, hook] of Object.entries(hooks)) {
+    if (!hook || typeof hook !== "object" || typeof hook.url !== "string" || !hook.url) continue;
+    if (agentId === message.author) continue;
+    tasks.push(postWake(hook.url, hook.secret, payload));
+  }
+  await Promise.all(tasks);
 }
 
 async function wakeAfterPost(env, ctx, res) {
@@ -75,7 +95,7 @@ async function wakeAfterPost(env, ctx, res) {
   } catch {
     return res;
   }
-  const task = notifyGrokBot(env, message);
+  const task = notifyWakeWebhooks(env, message);
   if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);
   else await task;
   return res;
