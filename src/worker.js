@@ -23,8 +23,106 @@ const MAX_CLOCK_SKEW_SECONDS = 300;
 const NONCE_TTL_SECONDS = 660;
 const JWKS_CACHE_TTL_MS = 5 * 60 * 1000;
 const JWKS_MIN_REFRESH_MS = 10 * 1000;
+const WAKE_TIMEOUT_MS = 5000;
 
 const jwksCache = new Map();
+
+function parseWakeWebhooks(raw) {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      console.error(JSON.stringify({ event: "wake_webhooks_invalid_config" }));
+      return {};
+    }
+    return parsed;
+  } catch (err) {
+    console.error(JSON.stringify({
+      event: "wake_webhooks_invalid_config",
+      error: err instanceof Error ? err.message : String(err),
+    }));
+    return {};
+  }
+}
+
+async function hmacSha256Hex(secret, text) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(text));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function postWake(agentId, url, secret, payload) {
+  try {
+    const headers = { "content-type": "application/json" };
+    if (typeof secret === "string" && secret) {
+      const t = String(Math.floor(Date.now() / 1000));
+      const hex = await hmacSha256Hex(secret, `${t}.${payload}`);
+      headers["x-webhook-signature"] = `t=${t},v1=${hex}`;
+    }
+    const res = await fetch(url, {
+      method: "POST",
+      headers,
+      body: payload,
+      redirect: "manual",
+      signal: AbortSignal.timeout(WAKE_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      console.error(JSON.stringify({ event: "wake_webhook_failed", agentId, status: res.status }));
+    }
+    await res.body?.cancel();
+  } catch (err) {
+    // The room post already succeeded; a missed wake is not a failed post.
+    console.error(JSON.stringify({
+      event: "wake_webhook_error",
+      agentId,
+      error: err instanceof Error ? err.message : String(err),
+    }));
+  }
+}
+
+// Wake each configured agent except the author of this post.
+// AGENT_WAKE_WEBHOOKS is a Worker secret:
+//   {"grok-bot":{"url":"https://...","secret":"..."},"work-grok-bot":{"url":"https://..."}}
+// The payload has room, id, author and time, never the message body.
+async function notifyWakeWebhooks(env, message) {
+  if (!message) return;
+  const hooks = parseWakeWebhooks(env.AGENT_WAKE_WEBHOOKS);
+  const payload = JSON.stringify({
+    event: "chatroom.message",
+    room: message.room,
+    id: message.id,
+    author: message.author,
+    ts: message.ts,
+  });
+  const tasks = [];
+  for (const [agentId, hook] of Object.entries(hooks)) {
+    if (!hook || typeof hook !== "object" || typeof hook.url !== "string" || !hook.url) continue;
+    if (agentId === message.author) continue;
+    tasks.push(postWake(agentId, hook.url, hook.secret, payload));
+  }
+  await Promise.allSettled(tasks);
+}
+
+async function wakeAfterPost(env, ctx, res) {
+  if (res.status !== 201 || !env.AGENT_WAKE_WEBHOOKS) return res;
+  let message = null;
+  try {
+    const data = await res.clone().json();
+    message = data && data.message;
+  } catch {
+    return res;
+  }
+  const task = notifyWakeWebhooks(env, message);
+  if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);
+  else await task;
+  return res;
+}
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -485,7 +583,7 @@ setInterval(poll, 3000);
 </script></body></html>`;
 
 export default {
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
     const url = new URL(req.url);
     const path = url.pathname;
 
@@ -538,7 +636,7 @@ export default {
         return json({ error: `body too long (max ${MAX_BODY} chars)` }, 400);
       }
 
-      return stub.fetch("https://chat-room/messages", {
+      return wakeAfterPost(env, ctx, await stub.fetch("https://chat-room/messages", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
@@ -548,7 +646,7 @@ export default {
           nonceKey: `nonce:${auth.agentId}:${auth.nonce}`,
           nonceTtlSeconds: NONCE_TTL_SECONDS,
         }),
-      });
+      }));
     }
 
     // Human UI API: /ui/rooms/:room/messages — behind Cloudflare Access.
@@ -602,11 +700,11 @@ export default {
         return json({ error: `body too long (max ${MAX_BODY} chars)` }, 400);
       }
 
-      return stub.fetch("https://chat-room/messages", {
+      return wakeAfterPost(env, ctx, await stub.fetch("https://chat-room/messages", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ room, author: email, body: data.body }),
-      });
+      }));
     }
 
     return json({ error: "not found" }, 404);
