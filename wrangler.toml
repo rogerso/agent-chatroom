@@ -12,6 +12,18 @@ bindings = [
 tag = "v1"
 new_sqlite_classes = ["ChatRoom"]
 
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = true
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 1
+
 # Configure Cloudflare Access JWT verification for /ui/* (or set as secrets):
 # [vars]
 # ACCESS_TEAM_DOMAIN = "<your-team>.cloudflareaccess.com"
