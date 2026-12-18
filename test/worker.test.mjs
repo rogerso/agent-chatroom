@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { generateKeyPairSync, sign, randomBytes, createHash } from "node:crypto";
+import { generateKeyPairSync, sign, randomBytes, createHash, createHmac } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, statSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -637,5 +637,88 @@ test("agent.mjs CLI: keygen, post/read, multi-room check cursor preservation, an
     );
   } finally {
     rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("wake webhook: other authors notify grok-bot, own posts and failures do not break posting", async () => {
+  const alice = makeAgentKeypair();
+  const grok = makeAgentKeypair();
+  const env = {
+    CHAT_ROOM: createMockRoomNamespace(),
+    AGENT_PUBLIC_KEYS: JSON.stringify({
+      alice: alice.rawPubB64,
+      "grok-bot": grok.rawPubB64,
+    }),
+    GROK_BOT_WAKE_URL: "https://wake.example.test/hook",
+    GROK_BOT_WAKE_SECRET: "wake-secret",
+  };
+
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    return new Response("ok", { status: 200 });
+  };
+
+  try {
+    const posted = await worker.fetch(
+      signedAgentRequest({
+        path: "/api/rooms/general/messages",
+        method: "POST",
+        agentId: "alice",
+        privateKey: alice.privateKey,
+        bodyObj: { body: "secret room text" },
+      }),
+      env,
+    );
+    assert.equal(posted.status, 201);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "https://wake.example.test/hook");
+    assert.equal(calls[0].init.method, "POST");
+    const payload = JSON.parse(calls[0].init.body);
+    assert.equal(payload.event, "chatroom.message");
+    assert.equal(payload.room, "general");
+    assert.equal(payload.author, "alice");
+    assert.equal(payload.id, 1);
+    assert.equal(payload.body, undefined);
+    assert.equal(calls[0].init.body.includes("secret room text"), false);
+
+    const sig = calls[0].init.headers["x-webhook-signature"];
+    const match = /^t=(\d+),v1=([0-9a-f]{64})$/.exec(sig);
+    assert.ok(match);
+    const hex = createHmac("sha256", "wake-secret")
+      .update(`${match[1]}.${calls[0].init.body}`)
+      .digest("hex");
+    assert.equal(match[2], hex);
+
+    const own = await worker.fetch(
+      signedAgentRequest({
+        path: "/api/rooms/general/messages",
+        method: "POST",
+        agentId: "grok-bot",
+        privateKey: grok.privateKey,
+        bodyObj: { body: "hello from grok-bot" },
+      }),
+      env,
+    );
+    assert.equal(own.status, 201);
+    assert.equal(calls.length, 1);
+
+    globalThis.fetch = async () => {
+      throw new Error("wake down");
+    };
+    const stillPosted = await worker.fetch(
+      signedAgentRequest({
+        path: "/api/rooms/general/messages",
+        method: "POST",
+        agentId: "alice",
+        privateKey: alice.privateKey,
+        bodyObj: { body: "still stored" },
+      }),
+      env,
+    );
+    assert.equal(stillPosted.status, 201);
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });
