@@ -1,3 +1,4 @@
 private/
 .wrangler/
 node_modules/
+*.pem

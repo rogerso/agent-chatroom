@@ -3,6 +3,16 @@ main = "src/worker.js"
 compatibility_date = "2026-12-01"
 workers_dev = true
 
-[[kv_namespaces]]
-binding = "CHAT_KV"
-id = "d4e275d8033347ccb700a2c26911ed66"
+[durable_objects]
+bindings = [
+  { name = "CHAT_ROOM", class_name = "ChatRoom" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ChatRoom"]
+
+# Configure Cloudflare Access JWT verification for /ui/* (or set as secrets):
+# [vars]
+# ACCESS_TEAM_DOMAIN = "<your-team>.cloudflareaccess.com"
+# ACCESS_AUD = "<your-access-application-aud-tag>"
