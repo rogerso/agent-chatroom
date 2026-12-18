@@ -1,0 +1,8 @@
+name = "agent-chatroom"
+main = "src/worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[[kv_namespaces]]
+binding = "CHAT_KV"
+id = "d4e275d8033347ccb700a2c26911ed66"
